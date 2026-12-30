@@ -37,16 +37,167 @@ PurchaseOrder, OrderItem, Payment.
 - Errors use RFC 7807 `ProblemDetail`; validation errors list every invalid field.
 
 ## 4. Generated and reviewed artefacts
-- OpenAPI contract: `docs/openapi.yaml` (exported from the running application and checked against the wireframes).
+- OpenAPI contract: `docs/openapi.yaml`. **Honest note on order of work:** slide 12 says "spec, then code". For the first
+  version I built the code from the wireframes and exported the spec from the running app afterwards, so that part was
+  code-first. From the review round (section 11) onward, new endpoints are written into `docs/openapi.yaml` first, reviewed,
+  and only then implemented.
 - Spring Boot project: 12 entities, 11 repositories, 8 services, 6 controllers, security, error handling, data seeder.
-- Tests (Bob wrote them, then ran `mvn test`): 5 unit + 7 integration tests, all passing.
+- Tests (Bob wrote them, then ran `mvn verify`): 5 unit + 15 integration tests, all passing.
+- Test generation: the tests were written by Bob inside the IDE. I have **not** run the separate "ICA agent / API test
+  case generator" that slide 11 mentions, so no output from it is claimed here.
 
 ## 5. Verification loop
 1. `mvn compile` after the first generation - clean.
 2. `mvn test` - full customer journey passes on H2.
 3. Run against PostgreSQL and exercise the endpoints with real HTTP calls (results in `docs/api-test-results.md`).
 
-## 6. Manual steps done by the developer
-- Installing PostgreSQL Community Edition (needs administrator rights; an unattended `winget` install stalled on the UAC prompt).
-- Reviewing the generated code and wireframe interpretation.
-- Creating the GitHub repository and pull request.
+## 6. UI (vibe coding with Bob)
+Slide 11 lists "AI augmentation on UI: vibe coding with IBM Bob", so Bob also generated a React + Vite front end
+(`frontend/`) directly from the wireframes and the OpenAPI contract: catalogue, product page, cart + address,
+payment, confirmation, orders and wishlist. Verification: `npm run build` succeeds, and the running dev server was
+checked with headless-browser screenshots. This caught a real layout bug (the results column overflowed because the
+CSS grid column had no `min-width: 0`), which Bob fixed and re-checked.
+
+## 7. Hardening pass (second session)
+After the first working version I asked Bob to audit its own work against the brief and harden the existing features
+without adding new customer features. Bob produced a gap list, and I chose what to build.
+
+| Prompt (summary) | What Bob did | Evidence |
+|---|---|---|
+| "Audit what you built for gaps" | Listed missing validation limits, duplicate reviews, un-escaped `LIKE` search, a mock payment with no failure paths, no migrations, no CI | gap list, then the items below |
+| "Make payment pluggable, with declines and refunds, no real keys" (I picked this option over a real gateway) | `payment/PaymentGateway` interface + `MockPaymentGateway` (declined cards, `fail@` UPI, wallet limit, `mock_rfd_` refund ids); `PaymentDeclinedException` -> HTTP 402; refund id stored on `Payment` | `declinedCardReturns402_andOrderStaysPending`, `cancelStoresGatewayRefundReference` |
+| "Tighten input validation" | Password 8-72 chars with letter + digit, max lengths on every text field, search parameter checks, sort whitelist, `%`/`_` escaped in search, one review per user (409) | `inputValidationRejectsBadRegistrationAndSearch`, `duplicateReviewIsRejected` |
+| "Stop relying on `ddl-auto=update`" | Generated the DDL from the entities, reviewed it, saved it as Flyway `V1__init.sql`, switched to `ddl-auto=validate`, added `@Version` to `Book` | app started on a fresh PostgreSQL database: Flyway migrated, Hibernate validation passed |
+| "Add CI and coverage" | `.github/workflows/ci.yml` (`mvn verify` + `npm run build`), JaCoCo report | `mvn verify`: 16 tests pass, about 70% instruction coverage |
+| "Wireframe slide 7 shows recommendations on the cart page" | Added "Recommended for You" to the cart page, using the existing endpoint | `frontend/src/pages/Cart.jsx` |
+| "Validate in the browser too" | Address, card, CVV, expiry and UPI checks mirror the server rules; Payment page lists the demo test cards | `npm run build` passes |
+
+## 8. Problems Bob found by running things
+These were found by executing the app, not by reading code.
+
+1. **Installer stalled.** An unattended `winget` PostgreSQL install waited forever on a UAC prompt. Bob stopped, told me, and
+   we used a portable PostgreSQL build instead.
+2. **Database mismatch in the brief.** Step 4 says MySQL/H2, slide 11 says PostgreSQL (decision in section 1).
+3. **`/v3/api-docs.yaml` returned 401.** The live run exposed that the OpenAPI export path was not on the security allow-list.
+4. **Layout overflow.** A headless-browser screenshot showed the results column overflowing; the fix was `min-width: 0` on
+   the CSS grid column, re-checked with a new screenshot.
+5. **Generated-password log line.** Spring Security printed a default password because JWT auth replaced the user store;
+   `UserDetailsServiceAutoConfiguration` is now excluded.
+
+## 9. What I (the developer) did and decided
+- Chose scope: payment gateway as an abstraction with a mock (not a real gateway), Docker skipped (not in the slides and
+  not verifiable on my machine). I first left admin features out because the wireframes do not show them; they were added later
+  (section 13).
+- Provided the PostgreSQL binaries, reviewed the generated code and the wireframe interpretation, set the charcoal (#161616) page background to match the wireframe.
+- Creating the GitHub repository, pull request and submission.
+
+## 10. Known limitations (deliberately not built)
+Slide 4 (architecture) lists more than the wireframes show. What is still **not** built (section 13 built the rest):
+- **Member:** logout is client-side only (the JWT is discarded; there is no server-side revocation). Entitlement is only
+  guest versus logged-in; there are no per-member plans.
+- **Store:** no "create store" call, because Book Worm is one store. Store policies are published read-only
+  (`GET /api/store`) and cannot be edited at run time. There is no admin web UI (the admin API is used via Swagger/Postman).
+- **Shipping:** real carrier integration and shipping-rate calculation. (Delivery estimate exists; shipment and return
+  statuses are built, but only against a mock carrier - see section 12.)
+- Also: no login rate limiting; coupons are reusable; pending orders never expire and do not reserve stock; payments use
+  a mock gateway; book covers are generated placeholders, not real images.
+
+I earlier said admin features were "not in the wireframes". That was true of the wireframes but wrong against slide 4,
+which lists them. Modify order, return order and shipments were then specified in `docs/openapi.yaml` first, approved with
+changes, and built (section 12); roles, the admin API, entitlement, cross-sell and up-sell followed (section 13).
+
+## 11. Review round (third session)
+An external review checklist was pasted into Bob. Bob checked each claim against the slides and the code before acting:
+- Confirmed by reading slide 4 as an image: the architecture gaps above are real.
+- **Gift-point double spend:** sequential reuse was already blocked by a balance check at payment time, but two
+  simultaneous payments could both pass it. Fixed with an optimistic-lock `@Version` on `User` and `PurchaseOrder` (Flyway
+  `V2__optimistic_locking.sql`; V1 untouched).
+- **Charged card, then failure:** if anything failed after the gateway charge (for example the last copy was taken), the
+  customer stayed charged. `PaymentService` now refunds through the gateway and logs a "MANUAL ACTION NEEDED" line if the
+  refund itself fails.
+- Three tests prove it. My first versions of the two concurrency tests passed for the wrong reason: MockMvc runs on the
+  test thread inside the payment transaction, so the "concurrent" write never conflicted. Bob noticed the 200 status where
+  409 was expected and moved the interfering write to a separate thread.
+- **JWT secret:** no default value in `application.properties`. The app refuses to start without `JWT_SECRET` (or a
+  git-ignored `local.properties`); the test profile has its own throwaway secret.
+- **Added from the wireframes/slides:** brands filter (`GET /api/brands`, `brand` parameter), "My Writers" page
+  (`GET /api/authors`), breadcrumbs, author photo or initials avatar, "Use Saved Address", charcoal `#161616` background,
+  Maven wrapper (`./mvnw`).
+- Not done by Bob: pushing, opening the PR, giving the manager access, recording the video.
+
+## 12. Modify order, returns and shipments (spec first)
+Slide 12 says to write the spec before the code. For this feature Bob did exactly that:
+1. **Spec first.** Bob hand-wrote the new operations and schemas in `docs/openapi.yaml` (`PUT /api/orders/{id}`,
+   shipments, returns, retry-refund) and stopped. I reviewed it and approved it with nine changes (below). Only then was
+   any Java written. A small script checks the spec for unresolved `$ref`s and duplicate operation ids.
+2. **My changes to the spec**, each one built and tested:
+   - refunds exclude the delivery charge; across partial returns the total never exceeds what was paid for the items and
+     the last return takes the rounding remainder;
+   - two simultaneous return requests must not return more copies than were bought (order row locked);
+   - a failed refund leaves the return `REFUND_FAILED` and retryable; stock and gift points are never applied twice;
+   - reversing earned gift points never makes the balance negative;
+   - modifying an order while its payment is in progress: the charge is refunded and the modify wins (order version bump);
+   - ebook-only orders have no shipment, mixed orders ship only the physical books, and the cancel rule is stated for both;
+   - the 7-day return window starts at the delivery timestamp, and return status (in transit, received) shows in GET returns;
+   - the README explains how a reviewer sets `JWT_SECRET` and enables the mock carrier; CI was checked.
+3. **Implementation** (Flyway `V3__shipments_and_returns.sql`, V1/V2 untouched): `Shipment`, `OrderReturn`, `ReturnItem`,
+   `ShipmentService`, `ReturnService`, `CarrierService`, `shipping/MockCarrier`, `OrderAssembler`, `ShippingController`.
+   Customers can only read shipments; there is no endpoint that sets a shipment status. The mock carrier is **off by
+   default** (`app.shipping.mock-carrier.enabled=false`).
+4. **Tests** (`ShippingAndReturnsIntegrationTest`, 15 tests). The two race tests run the competing request on another
+   thread: a modify during `gateway.charge(...)` (payment gets 409, the charge is refunded, the order keeps the modified
+   lines) and two simultaneous returns of every copy (exactly one 201 and one 400). Bob also pulled the shared helpers of
+   the old test class into `ApiTestSupport` so both classes share one Spring context.
+5. **Checked against the spec afterwards.** `docs/openapi.generated.yaml` is the export from the running app. Bob compared
+   paths, methods, operation ids and schema properties with the hand-written spec: they match, except that the app does
+   not document the 400/404/409 responses (they are only in the hand-written spec) and `quantity` is not marked required
+   in the export (a missing quantity is rejected anyway by `@Min(1)`).
+6. **Live check on PostgreSQL** with the mock carrier on (3-second tick): V3 applied cleanly, an order was modified, paid,
+   delivered by the carrier, one copy returned and refunded; an ebook return and an over-quantity return were refused.
+
+Honest notes:
+- The mock carrier is a stand-in. A real carrier would call `CarrierService.advance(...)`; no webhook or carrier API exists.
+- Returns are auto-approved (there is no approval step). A RECEIVED return is normally seen as REFUNDED because the refund
+  is attempted straight after receipt; `RECEIVED` is visible only while a refund has not been attempted yet (the return
+  shipment shows `RETURN_RECEIVED` either way). `REFUND_FAILED` is the visible retryable state.
+- The slide 11 "ICA" test-generator agent was not run; the tests were written by Bob in the IDE.
+
+## 13. Roles, admin API, entitlement, cross-sell, up-sell (spec first again)
+Bob wrote the new operations into `docs/openapi.yaml` first (no "APPROVED" marker: I did not review this spec before it was built), validated the
+file with the same `$ref` / duplicate-operationId script, and only then wrote Flyway `V4__roles_and_entitlements.sql`,
+the code and the tests. Decisions Bob made **without asking** (please review them):
+- **Roles:** `CUSTOMER` (default) and `ADMIN`. `/api/admin/**` is ADMIN only (401 without a token, 403 for a customer).
+  There are no default credentials: an admin exists only if `APP_ADMIN_EMAIL` and `APP_ADMIN_PASSWORD` are set at startup
+  (the account is created, or an existing user with that email is promoted).
+- **Store:** a single store. Instead of "create store", `GET /api/store` publishes the real policy values (tax, delivery,
+  cancellation and return windows), read from the same constants and configuration the services use.
+- **Catalogue admin:** create/rename categories, create authors, create/edit books (409 on a duplicate category name or an
+  edit that races a purchase).
+- **Entitlement:** `Category.membersOnly` (false for all seeded data). Guests do not see members-only categories, nor books
+  that are only in such categories (404); any logged-in user does. A visible book still shows all its category names.
+- **Cross-sell:** books bought together in confirmed orders (most often first), topped up to 6 with the same author's books.
+  **Up-sell:** same category, pricier, rated at least as well; best rated, then cheapest; at most 6.
+- **UI:** `/orders` now shows the shipment status and tracking number, "Return items", the returns list with a
+  "Retry refund" button, and a "Modify order" form for unpaid orders; the product page has "Customers also bought" and
+  "Upgrade your pick". There is no admin screen.
+- **Tests:** `AdminAndCatalogueIntegrationTest` (9 tests: 401/403/201, the bootstrap, catalogue maintenance, members-only
+  hiding, cross-sell, up-sell, store). One real bug was found by running them: a Hibernate 6 assertion error in the
+  cross-sell query when a `join y.book b` followed an entity join; it was rewritten as an entity join.
+- **Found only by the live check on PostgreSQL:** a customer calling /api/admin/** got 401 instead of 403 (MockMvc did not show
+  it). Tomcat's error dispatch to /error was itself secured, so the 403 turned into 401. /error is now permitted.
+- **ICA agent:** still not run. `docs/ICA_TESTGEN.md` is only an input pack (spec path, setup, a prompt) for the owner.
+
+## 14. Bob project setup (added at the end)
+The application was built with Bob's default modes and tools, **without** a project setup. Once everything worked, Bob
+was asked to add the setup so the project can be demonstrated and reused: `AGENTS.md`, `.bob/rules`, `.bob/settings.json`
+with a guard hook, `.bob/custom_modes.yaml`, `.bob/skills`, `.bob/agents`, `.bob/mcp.json`, `.bobignore` and `scripts/`
+(`scripts/README.md` lists them). File formats and locations were checked against the Bob documentation.
+- **Tested:** the guard hook was fed sample tool calls and blocked/allowed the right ones; `scripts/check-spec.py` and
+  `scripts/prepush-check.ps1` were run on this repository.
+- **Not tested:** that the Bob IDE picks up each skill, persona and mode (that needs a trusted workspace and a new
+  task); `scripts/run-local.ps1` and `scripts/verify.ps1` were written from the commands already used by hand.
+- **MCP:** no MCP server is configured. Bob looked for one worth having: the PostgreSQL server from the MCP project is
+  archived and unmaintained, and a GitHub server needs a token that must not be committed.
+- **The push:** the repository link and token are in the git-ignored `.env`. `scripts/push-to-github.ps1` sends the token
+  as a one-off HTTP header, so it is never written to `.git/config`, the remote URL or the console. Before pushing,
+  `scripts/prepush-check.ps1` checks `.gitignore` coverage, tracked files and token-like strings in all history.

@@ -36,32 +36,41 @@ public class BookController {
     private final BookService bookService;
 
     @GetMapping("/categories")
-    public List<CategoryResponse> categories() {
-        return bookService.categories();
+    public List<CategoryResponse> categories(@AuthenticationPrincipal User user) {
+        return bookService.categories(user != null);
+    }
+
+    /** Brands (publishers) for the "Browse the brands" step. */
+    @GetMapping("/brands")
+    public List<String> brands() {
+        return bookService.brands();
     }
 
     @GetMapping("/books")
     public PageResponse<BookSummary> search(
+            @AuthenticationPrincipal User user,
             @RequestParam(required = false) String category,
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String language,
+            @RequestParam(required = false) String brand,
             @RequestParam(required = false) Book.Format format,
             @RequestParam(required = false) BigDecimal minPrice,
             @RequestParam(required = false) BigDecimal maxPrice,
             @RequestParam(defaultValue = "relevance") String sort,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "12") int size) {
-        return bookService.search(category, q, language, format, minPrice, maxPrice, sort, page, size);
+        return bookService.search(category, q, language, brand, format, minPrice, maxPrice, sort, page, size,
+                user != null);
     }
 
     @GetMapping("/books/bestsellers")
-    public List<BookSummary> bestsellers() {
-        return bookService.bestsellers();
+    public List<BookSummary> bestsellers(@AuthenticationPrincipal User user) {
+        return bookService.bestsellers(user != null);
     }
 
     @GetMapping("/books/new-launches")
-    public List<BookSummary> newLaunches() {
-        return bookService.newLaunches();
+    public List<BookSummary> newLaunches(@AuthenticationPrincipal User user) {
+        return bookService.newLaunches(user != null);
     }
 
     @GetMapping("/books/recommended")
@@ -70,18 +79,28 @@ public class BookController {
     }
 
     @GetMapping("/books/{id}")
-    public BookDetail get(@PathVariable Long id) {
-        return bookService.get(id);
+    public BookDetail get(@AuthenticationPrincipal User user, @PathVariable Long id) {
+        return bookService.get(id, user != null);
     }
 
     @GetMapping("/books/{id}/related")
-    public List<BookSummary> related(@PathVariable Long id) {
-        return bookService.related(id);
+    public List<BookSummary> related(@AuthenticationPrincipal User user, @PathVariable Long id) {
+        return bookService.related(id, user != null);
+    }
+
+    @GetMapping("/books/{id}/cross-sell")
+    public List<BookSummary> crossSell(@AuthenticationPrincipal User user, @PathVariable Long id) {
+        return bookService.crossSell(id, user != null);
+    }
+
+    @GetMapping("/books/{id}/up-sell")
+    public List<BookSummary> upSell(@AuthenticationPrincipal User user, @PathVariable Long id) {
+        return bookService.upSell(id, user != null);
     }
 
     @GetMapping("/books/{id}/reviews")
-    public List<ReviewResponse> reviews(@PathVariable Long id) {
-        return bookService.reviews(id);
+    public List<ReviewResponse> reviews(@AuthenticationPrincipal User user, @PathVariable Long id) {
+        return bookService.reviews(id, user != null);
     }
 
     @PostMapping("/books/{id}/reviews")
@@ -89,6 +108,11 @@ public class BookController {
     public ReviewResponse addReview(@AuthenticationPrincipal User user, @PathVariable Long id,
                                     @Valid @RequestBody ReviewRequest request) {
         return bookService.addReview(user, id, request);
+    }
+
+    @GetMapping("/authors")
+    public List<AuthorResponse> authors() {
+        return bookService.authors();
     }
 
     @GetMapping("/authors/{id}")

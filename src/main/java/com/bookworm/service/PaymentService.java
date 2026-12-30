@@ -1,6 +1,5 @@
 package com.bookworm.service;
 
-import com.bookworm.dto.OrderDtos.OrderResponse;
 import com.bookworm.dto.OrderDtos.PaymentRequest;
 import com.bookworm.dto.OrderDtos.PaymentResponse;
 import com.bookworm.entity.Book;
@@ -10,10 +9,15 @@ import com.bookworm.entity.PurchaseOrder;
 import com.bookworm.entity.User;
 import com.bookworm.exception.BadRequestException;
 import com.bookworm.exception.ConflictException;
+import com.bookworm.exception.PaymentDeclinedException;
+import com.bookworm.payment.GatewayResult;
+import com.bookworm.payment.PaymentGateway;
+import com.bookworm.payment.PaymentInstrument;
 import com.bookworm.repository.CartItemRepository;
 import com.bookworm.repository.PaymentRepository;
 import com.bookworm.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,28 +28,34 @@ import java.time.format.DateTimeParseException;
 import java.util.UUID;
 
 /**
- * Simulated payment gateway: validates the chosen instrument, never stores card data,
- * and confirms the order on success.
+ * Validates the chosen payment instrument, charges it through the {@link PaymentGateway} and, on approval,
+ * confirms the order. Card data is never stored - only the masked instrument and the gateway transaction id.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 @Transactional
 public class PaymentService {
 
+    static final String NO_CHARGE_PREFIX = "no-charge-";
+
     private static final DateTimeFormatter EXPIRY_FORMAT = DateTimeFormatter.ofPattern("MM/yyyy");
     private static final String UPI_PATTERN = "^[\\w.\\-]{2,}@[A-Za-z]{2,}$";
 
     private final OrderService orderService;
+    private final PaymentGateway paymentGateway;
     private final PaymentRepository paymentRepository;
     private final CartItemRepository cartItemRepository;
     private final UserRepository userRepository;
+    private final ShipmentService shipmentService;
+    private final OrderAssembler assembler;
 
     public PaymentResponse pay(User user, Long orderId, PaymentRequest request) {
         PurchaseOrder order = orderService.findOwned(user, orderId);
         if (order.getStatus() != PurchaseOrder.Status.PENDING_PAYMENT) {
             throw new ConflictException("Order is not awaiting payment");
         }
-        String maskedInstrument = validateAndMask(request);
+        PaymentInstrument instrument = validate(request);
 
         User owner = userRepository.findById(user.getId()).orElseThrow();
         if (owner.getGiftPoints() < order.getPointsRedeemed()) {
@@ -57,6 +67,33 @@ public class PaymentService {
             }
         }
 
+        // An order fully covered by gift points has nothing to charge, so the gateway is skipped.
+        String reference;
+        boolean charged = order.getTotal().signum() > 0;
+        if (!charged) {
+            reference = NO_CHARGE_PREFIX + UUID.randomUUID();
+        } else {
+            GatewayResult result = paymentGateway.charge(order.getId(), order.getTotal(), instrument);
+            if (!result.approved()) {
+                throw new PaymentDeclinedException(result.message());
+            }
+            reference = result.transactionId();
+        }
+
+        // The card is already charged here. If anything below fails (for example a concurrent purchase took the
+        // last copy, or the gift points were spent elsewhere), refund it before the failure reaches the customer.
+        try {
+            return confirm(owner, order, request, instrument, reference);
+        } catch (RuntimeException ex) {
+            if (charged) {
+                compensate(order, reference);
+            }
+            throw ex;
+        }
+    }
+
+    private PaymentResponse confirm(User owner, PurchaseOrder order, PaymentRequest request,
+                                    PaymentInstrument instrument, String reference) {
         for (OrderItem line : order.getItems()) {
             Book book = line.getBook();
             book.setStock(book.getStock() - line.getQuantity());
@@ -73,17 +110,33 @@ public class PaymentService {
                 .method(request.method())
                 .status(Payment.Status.SUCCESS)
                 .amount(order.getTotal())
-                .reference(UUID.randomUUID().toString())
-                .maskedInstrument(maskedInstrument)
+                .reference(reference)
+                .maskedInstrument(instrument.masked())
                 .createdAt(now)
                 .build());
+        shipmentService.createForward(order);
+        // Flush now so version conflicts surface inside pay(), where the charge can still be refunded.
+        userRepository.flush();
 
         return new PaymentResponse("Your purchase of the following reads is successful",
                 payment.getReference(), payment.getMethod(), payment.getStatus(), payment.getAmount(),
-                OrderResponse.from(order));
+                assembler.toResponse(order));
     }
 
-    private String validateAndMask(PaymentRequest request) {
+    private void compensate(PurchaseOrder order, String reference) {
+        try {
+            GatewayResult refund = paymentGateway.refund(reference, order.getTotal());
+            if (!refund.approved()) {
+                log.error("MANUAL ACTION NEEDED: order {} charged ({}) but the automatic refund was refused: {}",
+                        order.getId(), reference, refund.message());
+            }
+        } catch (RuntimeException refundFailure) {
+            log.error("MANUAL ACTION NEEDED: order {} charged ({}) and the automatic refund failed",
+                    order.getId(), reference, refundFailure);
+        }
+    }
+
+    private PaymentInstrument validate(PaymentRequest request) {
         switch (request.method()) {
             case CREDIT_CARD, DEBIT_CARD -> {
                 String digits = request.cardNumber() == null ? "" : request.cardNumber().replaceAll("[\\s-]", "");
@@ -97,19 +150,21 @@ public class PaymentService {
                     throw new BadRequestException("CVV must be 3 digits");
                 }
                 validateExpiry(request.expiry());
-                return "**** **** **** " + digits.substring(12);
+                return new PaymentInstrument(request.method(), digits, request.nameOnCard().trim(), request.cvv(),
+                        request.expiry().trim(), null, null);
             }
             case UPI -> {
                 if (request.upiId() == null || !request.upiId().matches(UPI_PATTERN)) {
                     throw new BadRequestException("Invalid UPI id");
                 }
-                return request.upiId();
+                return new PaymentInstrument(request.method(), null, null, null, null, request.upiId(), null);
             }
             case WALLET -> {
                 if (isBlank(request.walletProvider())) {
                     throw new BadRequestException("Wallet provider is required");
                 }
-                return request.walletProvider().trim();
+                return new PaymentInstrument(request.method(), null, null, null, null, null,
+                        request.walletProvider().trim());
             }
         }
         throw new BadRequestException("Unsupported payment method");

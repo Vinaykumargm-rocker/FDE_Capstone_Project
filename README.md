@@ -3,7 +3,12 @@
 Backend for the "Book Worm" online bookstore (AI Specialist - Cloud FullStack capstone). It was designed from the
 wireframes and architecture slide and built with an agentic IDE (IBM Bob) - see [AI_USAGE.md](AI_USAGE.md).
 
-**Stack:** Java 21, Spring Boot 3.3, Spring Data JPA, Spring Security + JWT, PostgreSQL, springdoc OpenAPI, JUnit 5.
+**Stack:** Java 21, Spring Boot 3.3, Spring Data JPA, Spring Security + JWT, PostgreSQL + Flyway, springdoc OpenAPI,
+JUnit 5, JaCoCo, GitHub Actions.
+
+More documentation: [data model + wireframe traceability](docs/DESIGN.md) ·
+[3-minute walkthrough script](docs/WALKTHROUGH.md) · [Postman collection](docs/bookworm.postman_collection.json) ·
+[AI usage log](AI_USAGE.md) · screenshots in [docs/screenshots](docs/screenshots).
 
 ## Customer journey covered
 
@@ -12,6 +17,9 @@ wireframes and architecture slide and built with an agentic IDE (IBM Bob) - see 
 | Login / user authentication | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/users/me` |
 | Select category, browse, search, filter (language, format, price), sort | `GET /api/categories`, `GET /api/books` |
 | Product page: detail, author, reviews, related reads | `GET /api/books/{id}`, `/related`, `/reviews`, `GET /api/authors/{id}` |
+| Cross-sell ("Customers also bought") and up-sell | `GET /api/books/{id}/cross-sell`, `GET /api/books/{id}/up-sell` |
+| Store policies (tax, delivery, cancellation, returns) | `GET /api/store` |
+| Catalogue maintenance (ADMIN only) | `POST/PUT /api/admin/categories`, `POST /api/admin/authors`, `POST/PUT /api/admin/books` |
 | Tentative delivery date | `estimatedDelivery` on every book payload |
 | Recommended / bestsellers / new launches | `GET /api/books/recommended`, `/bestsellers`, `/new-launches` |
 | Wishlist | `GET/POST/DELETE /api/wishlist/{bookId}` |
@@ -19,6 +27,9 @@ wireframes and architecture slide and built with an agentic IDE (IBM Bob) - see 
 | Delivery address | `GET/POST/PUT/DELETE /api/addresses` |
 | Place order, pay (credit/debit card, UPI, wallet), confirmation | `POST /api/orders`, `POST /api/orders/{id}/payments` |
 | Order history, Buy It Again, cancel within 48 hours | `GET /api/orders`, `POST /api/orders/{id}/buy-again`, `POST /api/orders/{id}/cancel` |
+| Modify an unpaid order (address, lines, coupon, gift points) | `PUT /api/orders/{id}` |
+| Shipment tracking | `GET /api/orders/{id}/shipments` |
+| Return items, track the return, retry a failed refund | `POST/GET /api/orders/{id}/returns`, `POST /api/orders/{id}/returns/{returnId}/retry-refund` |
 
 Full contract: [docs/openapi.yaml](docs/openapi.yaml). When the app runs, Swagger UI is at
 `http://localhost:8080/swagger-ui.html`.
@@ -28,11 +39,46 @@ Full contract: [docs/openapi.yaml](docs/openapi.yaml). When the app runs, Swagge
 - Tax 12%; delivery Rs. 40, free when the subtotal is Rs. 500 or more.
 - Coupons are flat-amount with a minimum order value (seeded: `SAVE100` min Rs. 400, `WELCOME50`).
 - Gift points: 1 point = Rs. 1 off; 1 point is earned per Rs. 100 paid. Points are redeemed when the payment succeeds.
-- Payment is a **simulated gateway**: it validates the instrument (Luhn check, CVV, expiry, UPI id) and never stores card
-  data - only a masked reference. Test card: `4111 1111 1111 1111`, any 3-digit CVV, future expiry `MM/yyyy`.
+- Payment goes through a `PaymentGateway` interface (`com.bookworm.payment`). The bundled **mock gateway** is active by
+  default (`app.payment.gateway=mock`); a real provider would be another implementation of the interface. Card data is
+  validated (Luhn, CVV, expiry) but never stored - only a masked reference.
+  - Success: `4111 1111 1111 1111`, any 3-digit CVV, future expiry `MM/yyyy`.
+  - Declined (HTTP 402, order stays pending): cards ending `0002`, `9995` (insufficient funds), `0069`, `0119`;
+    UPI ids starting `fail@`; wallet payments above Rs. 10,000.
+  - Cancelling an order calls the gateway refund and stores its reference (`mock_rfd_...`).
+- Validation: password 8-72 characters with a letter and a digit; text fields have maximum lengths; search text is
+  limited to 100 characters with `%`/`_` matched literally; `minPrice` must not exceed `maxPrice`; unknown `sort`
+  values are rejected (400); one review per user per book (409).
+- Errors are RFC 7807 problem documents: 400 validation, 401 auth, 402 payment declined, 404, 409 conflict (including
+  optimistic-lock clashes on `Book`).
 - An order is `PENDING_PAYMENT` until paid, then `CONFIRMED`. It can be cancelled within 48 hours of payment; the payment
   is marked `REFUNDED`, stock is restored and gift points are adjusted.
 - The cart is cleared (for the purchased books) only after a successful payment.
+- **Modify order:** only while `PENDING_PAYMENT`. The request replaces address, lines, coupon and gift-point choice and
+  the order is re-priced. Every modify bumps the order version, so a modify that races a payment either wins (the
+  payment is refunded through the gateway and answers 409) or loses (409); the order is never paid in its old shape.
+- **Shipments:** a paid order gets one `FORWARD` shipment for its **physical books only** (CREATED -> PACKED -> SHIPPED ->
+  OUT_FOR_DELIVERY -> DELIVERED). An ebook-only order has no shipment. Customers can only read shipments; only the
+  carrier integration moves them.
+- **Cancel:** within 48 hours of payment. Once the forward shipment is SHIPPED the whole order (ebooks too) can no
+  longer be cancelled; ebook-only orders are only bound by the 48-hour rule.
+- **Roles and entitlement:** a user is a `CUSTOMER` (default) or an `ADMIN`. `/api/admin/**` answers 401 without a token
+  and 403 for a customer. A category can be `membersOnly`: guests (no token) do not see it, nor books that are only in
+  members-only categories (404 on the book endpoints); logged-in users see everything. Nothing is members-only in the
+  seed data. Book Worm is a single store, so there is no "create store" call; `GET /api/store` publishes the policies.
+- **Cross-sell / up-sell:** cross-sell = books bought together with this one in confirmed orders (most often first),
+  topped up to 6 with other books by the same author; up-sell = same category, more expensive and rated at least as
+  well (best rated first, then cheapest), at most 6. Neither contains the book itself.
+- **Returns:** physical books of a DELIVERED order, within `app.returns.window-days` (default 7) **of the delivery
+  timestamp**; ebooks cannot be returned. Partial and repeated returns are allowed, concurrent requests are serialised
+  (row lock) so more copies than were bought can never be returned. Returns are auto-approved (there is no approval step).
+  Status is visible in `GET /api/orders/{id}/returns`: REQUESTED -> PICKED_UP -> IN_TRANSIT -> RECEIVED -> REFUNDED.
+  - The refund covers the items only: the **delivery charge is never refunded**, and across partial returns the total
+    refunded never exceeds what was paid for those items (the last return takes the rounding remainder).
+  - On receipt - exactly once - copies go back into stock (not for reason `DAMAGED`) and gift points are settled
+    (redeemed points restored, earned points reversed, balance never below 0).
+  - The gateway refund is a separate step. If it fails the return is `REFUND_FAILED`; retry it with
+    `.../retry-refund` (or the mock carrier retries it). A retry never restocks or touches points again.
 
 ## Run locally
 
@@ -42,16 +88,56 @@ Prerequisites: JDK 21, Maven 3.9+, PostgreSQL 14+ (Community Edition).
    ```
    psql -U postgres -c "CREATE DATABASE bookworm;"
    ```
-2. Start the application (tables are created automatically and demo books/coupons are seeded on first start):
+2. Start the application (Flyway creates the tables from `db/migration`; demo books/coupons are seeded on first start):
    ```
-   mvn clean install
-   mvn spring-boot:run
+   ./mvnw clean install      # or "mvn" if Maven is installed; on Windows use mvnw.cmd
+   ./mvnw spring-boot:run
    ```
 3. Open `http://localhost:8080/swagger-ui.html` or call the API with Insomnia/curl.
 
 Configuration (environment variables, see `src/main/resources/application.properties`):
-`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `SERVER_PORT`.
-Use a long random `JWT_SECRET` outside local development.
+`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `SERVER_PORT`, `APP_SHIPPING_MOCK_CARRIER_ENABLED`,
+`APP_ADMIN_EMAIL`, `APP_ADMIN_PASSWORD`.
+
+### Reviewer setup: JWT secret and mock carrier
+
+**`JWT_SECRET` has no default and the app will not start without it** (the tests and CI do not need it: the `test`
+profile has its own). Pick 32+ random characters and set it in one of two ways:
+
+```
+# PowerShell                                  # bash
+$env:JWT_SECRET = "<32+ random characters>"   export JWT_SECRET="<32+ random characters>"
+```
+
+or, for local runs only, put one line `app.jwt.secret=<32+ random characters>` in a git-ignored `local.properties` file
+next to `pom.xml` (the app imports it automatically). Changing the secret invalidates old tokens: log in again.
+
+**Shipments only move when a carrier says so.** The bundled mock carrier is **off by default**, so a new order's shipment
+stays `CREATED` (and a return stays `REQUESTED`) - which also means returns cannot be tried out until something delivers
+the parcel. To try the whole flow end to end, switch the mock carrier on; every tick moves each open shipment one step
+(a fresh order is DELIVERED after four ticks, a return is RECEIVED after three) and retries failed refunds:
+
+```
+# PowerShell                                                     # bash
+$env:APP_SHIPPING_MOCK_CARRIER_ENABLED = "true"                  export APP_SHIPPING_MOCK_CARRIER_ENABLED=true
+$env:APP_SHIPPING_MOCK_CARRIER_TICK_MS = "5000"   # optional      export APP_SHIPPING_MOCK_CARRIER_TICK_MS=5000
+./mvnw spring-boot:run
+```
+
+(equivalently `app.shipping.mock-carrier.enabled=true` and `app.shipping.mock-carrier.tick-ms=5000` in
+`local.properties`). The default tick is 30 seconds. There is deliberately no endpoint for customers to change a shipment
+status. The return window is `app.returns.window-days` (default 7).
+
+### Admin account
+
+There is no default admin. To get one, set both variables before starting the app; the account is created (or an existing
+user with that email is promoted) at startup. Then log in through `POST /api/auth/login` and use the token on `/api/admin/**`.
+
+```
+# PowerShell                                   # bash
+$env:APP_ADMIN_EMAIL = "owner@example.com"     export APP_ADMIN_EMAIL=owner@example.com
+$env:APP_ADMIN_PASSWORD = "<your password>"    export APP_ADMIN_PASSWORD="<your password>"
+```
 
 ## Quick API walkthrough
 
@@ -68,16 +154,71 @@ curl -X POST localhost:8080/api/cart/items -H "Authorization: Bearer $TOKEN" -H 
   -d '{"bookId":1,"quantity":2}'
 ```
 
+## Web UI (React + Vite)
+
+A UI that follows the wireframes lives in [`frontend/`](frontend). It talks to the API above through a Vite dev-server
+proxy (`/api` -> `http://localhost:8080`), so no CORS setup is needed.
+
+```
+cd frontend
+npm install
+npm run dev        # http://localhost:5173  (backend must be running on :8080)
+npm run build      # production bundle in frontend/dist
+```
+
+| Screen (wireframe) | Route |
+|---|---|
+| Catalogue: categories, search/filters/sort, Recommended, Bestsellers, New Launches | `/` |
+| Product page: details, writer, reviews, Related Reads, Customers also bought, Upgrade your pick | `/books/:id` |
+| Cart + delivery address + Grand Total (coupon, gift points) | `/cart` |
+| Payment (card / UPI / wallet) | `/pay/:orderId` |
+| Purchase confirmation | `/confirmation/:orderId` |
+| My Orders: Buy it Again, cancel within 48 h, modify unpaid order, shipment status, return items, retry refund | `/orders` |
+| My Wishlist | `/wishlist` |
+| Login / Register | `/login` |
+
+Book covers are generated placeholders because the seed data has no image URLs.
+
+
 ## Tests
 
 ```
-mvn test
+mvn verify        # runs the tests and writes the JaCoCo report to target/site/jacoco/index.html
 ```
 
 - `PricingServiceTest` - unit tests for tax, delivery, coupon and gift-point rules.
-- `StoreApiIntegrationTest` - MockMvc tests of the full journey (register, cart, order, payment, cancel/refund,
-  48-hour rule, search, recommendations, Buy It Again, wishlist, reviews, validation and auth errors) against in-memory H2.
+- `StoreApiIntegrationTest` - MockMvc tests of the full journey (register, cart, order, payment, declined payment,
+  cancel/refund, 48-hour rule, search, recommendations, Buy It Again, wishlist, reviews, validation and auth errors)
+  against in-memory H2 (Flyway is disabled in the `test` profile; Hibernate builds the schema there).
+- `AdminAndCatalogueIntegrationTest` - roles (401 / 403 / 201 on `/api/admin/**`), the admin bootstrap, catalogue
+  maintenance, members-only hiding, cross-sell, up-sell and `/api/store`.
+- `ShippingAndReturnsIntegrationTest` - modify order (including a modify racing a payment), shipments (ebook-only and
+  mixed orders), cancel rules, return rules and window, refund maths (delivery excluded, partial returns, rounding),
+  gift points never below 0, failed-refund retry (no double restock/points), two simultaneous return requests, and
+  the mock carrier being off by default.
 
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `mvn verify` and the front-end build on
+every push and pull request.
+
+## Working with IBM Bob
+
+The repository carries its own Bob setup, so a fresh clone behaves the same way for anyone (open the folder in Bob and
+trust the workspace, otherwise Bob ignores project settings, modes, skills and rules):
+
+| Path | Purpose |
+|---|---|
+| [`AGENTS.md`](AGENTS.md) | Project guide Bob loads for every task: spec-first workflow, commands, code map, rules that must hold. |
+| `.bob/rules/00-safety.md` | Hard rules for every mode: no secrets, no pushing unasked, never edit an applied migration. |
+| `.bob/settings.json` + `.bob/hooks/guard.mjs` | A `PreToolUse` hook (needs Node) that blocks reading/writing `.env` and `local.properties`, editing an existing Flyway migration, force pushes, credentials in a git remote and printing `.env`. |
+| `.bob/custom_modes.yaml` | Mode **API Designer (spec first)**: reads everything, edits only YAML/Markdown files under `docs/`, runs the spec check. |
+| `.bob/skills/` | `spec-first-change`, `verify-bookworm`, `run-bookworm-demo` (auto-selected by their descriptions) and `publish-to-github` (only when typed as `/publish-to-github`). |
+| `.bob/agents/` | Read-only personas: `code-reviewer`, `api-contract-reviewer`, `test-case-designer`. |
+| `.bob/mcp.json` | Project MCP servers. Empty on purpose: nothing in this project needs one, and a server with a token must live in your global `~/.bob/settings/mcp.json`, never in the repo. |
+| `.bobignore` | Keeps `.env`, `local.properties`, keys and build output away from Bob's file tools. |
+| [`scripts/`](scripts/README.md) | The commands the skills call: `verify.ps1`, `run-local.ps1`, `check-spec.py`, `prepush-check.ps1`, `push-to-github.ps1`. |
+
+These files were added **after** the application was built (the build used Bob's default modes and tools); they are not
+evidence of how the code was written. See `AI_USAGE.md` section 14.
 ## Project structure
 
 ```
@@ -89,12 +230,20 @@ src/main/java/com/bookworm
   exception/   domain exceptions + RFC 7807 error handler
   repository/  Spring Data repositories
   security/    JWT service, filter, security configuration
-  service/     business logic (pricing, cart, orders, payments, catalogue)
+  service/     business logic (pricing, cart, orders, payments, shipments, returns, catalogue)
+  shipping/    mock carrier (scheduled, off by default)
 ```
 
 ## Design notes / known limitations
 
-- Schema is generated with `spring.jpa.hibernate.ddl-auto=update`, which is fine for a capstone; a production system
-  should use Flyway/Liquibase migrations.
-- Payment is simulated; a real gateway integration would replace `PaymentService.validateAndMask`.
-- Stock is checked at cart, order and payment time but there is no row locking for concurrent last-copy purchases.
+- Schema changes go through Flyway (`src/main/resources/db/migration`); add a new `V5__...sql` file for each change
+  (V1-V4 are applied and never edited).
+  Hibernate runs with `ddl-auto=validate` and will refuse to start if entities and schema drift apart.
+- Payment uses a mock gateway; a real provider means adding another `PaymentGateway` implementation and setting
+  `app.payment.gateway`.
+- `Book` has an optimistic-lock `@Version`, so two concurrent last-copy purchases cannot both succeed (the loser gets 409).
+- Carrier integration is a mock: statuses come from `CarrierService` (driven by the optional mock carrier), not from a
+  real carrier API or webhook. Returns are auto-approved.
+- Not implemented: an admin web UI (the admin API is used through Swagger UI / Postman), per-plan entitlements (only guest vs
+  logged-in), carrier rate calculation, a real carrier, login rate limiting, single-use coupons, expiry of unpaid orders
+  (see `docs/DESIGN.md`). The slide 11 "ICA" test generator was not run; an input pack is in `docs/ICA_TESTGEN.md`.
